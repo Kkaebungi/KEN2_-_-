@@ -1,0 +1,100 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# CD 워크플로우: GitHub Actions
+# 트리거: main 브랜치 push (CI 완료 후)
+#
+# 수행 작업:
+#   1. Docker Hub 또는 GHCR에 이미지 푸시
+#   2. 원격 서버(또는 로컬 서버) SSH 배포
+#
+# 사전 설정 필요 (GitHub Secrets):
+#   - DOCKER_USERNAME: Docker Hub 계정명
+#   - DOCKER_PASSWORD: Docker Hub 액세스 토큰
+#   - DEPLOY_HOST:     배포 서버 IP 또는 도메인
+#   - DEPLOY_USER:     배포 서버 SSH 유저
+#   - DEPLOY_SSH_KEY:  SSH 개인 키 (PEM 형식)
+# ──────────────────────────────────────────────────────────────────────────────
+
+name: CD - Deploy
+
+on:
+  push:
+    branches:
+      - main            # main 브랜치 push 시 자동 배포
+
+env:
+  REGISTRY: docker.io
+  IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/image-filter-service
+
+jobs:
+  # ── Docker 이미지 빌드 & 푸시 ──────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tags }}
+
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Docker Hub 로그인
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Docker 이미지 메타데이터 생성
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-          # 커밋 SHA 태그 (예: sha-abc1234)
+            type=raw,value=latest         # latest 태그
+
+      - name: Docker Buildx 설정
+        uses: docker/setup-buildx-action@v3
+
+      - name: Docker 이미지 빌드 & Docker Hub 푸시
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── 원격 서버 배포 ──────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Server
+    runs-on: ubuntu-latest
+    needs: build-and-push     # 이미지 빌드 완료 후 실행
+
+    steps:
+      - name: SSH 배포 실행
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            # 최신 이미지 pull
+            docker pull ${{ env.IMAGE_NAME }}:latest
+
+            # 기존 컨테이너 중지 및 제거
+            docker stop image-filter-api || true
+            docker rm image-filter-api || true
+
+            # 새 컨테이너 실행
+            docker run -d \
+              --name image-filter-api \
+              --restart unless-stopped \
+              -p 8000:8000 \
+              --env-file /opt/image-filter/.env \
+              ${{ env.IMAGE_NAME }}:latest
+
+            # 헬스체크 대기
+            sleep 10
+            docker ps | grep image-filter-api

@@ -1,0 +1,134 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# CI 워크플로우: GitHub Actions
+# 트리거: main/develop 브랜치 push 및 모든 PR
+#
+# Jobs:
+#   1. lint   → flake8 코드 스타일 검사
+#   2. test   → pytest 단위 테스트 (lint 통과 후)
+#   3. docker → 빌드 + Docker Hub push (main 브랜치 push 시에만)
+#
+# 필요한 GitHub Secrets:
+#   - DOCKERHUB_USERNAME : Docker Hub 계정명
+#   - DOCKERHUB_PASSWORD : Docker Hub 액세스 토큰
+#     (Settings → Security → Personal access tokens에서 발급)
+# ──────────────────────────────────────────────────────────────────────────────
+
+name: CI - Lint / Test / Docker Push
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+
+env:
+  PYTHON_VERSION: "3.11"
+  # Docker Hub 이미지 전체 경로: <username>/image-filter-service
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/image-filter-service
+
+jobs:
+  # ── 1. 린트 ────────────────────────────────────────────────────────────────
+  lint:
+    name: Lint (flake8)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: 의존성 설치
+        run: pip install flake8
+
+      - name: flake8 실행
+        run: |
+          flake8 app/ \
+            --max-line-length=120 \
+            --ignore=W503 \
+            --statistics \
+            --count
+
+  # ── 2. 테스트 ───────────────────────────────────────────────────────────────
+  test:
+    name: Test (pytest)
+    runs-on: ubuntu-latest
+    needs: lint               # 린트 통과 후 실행
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Python 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: 의존성 설치
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio httpx
+
+      - name: pytest 실행
+        run: pytest tests/ -v --tb=short
+        env:
+          DEBUG: "True"
+          APP_NAME: "Image Filter Service (Test)"
+          PORT: "8001"
+          MAX_IMAGE_SIZE_MB: "10"
+          BLUR_KERNEL_SIZE: "15"
+
+  # ── 3. Docker 빌드 & Docker Hub Push ──────────────────────────────────────
+  docker:
+    name: Docker Build & Push
+    runs-on: ubuntu-latest
+    needs: test               # 테스트 통과 후 실행
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # BuildKit 활성화 (Dockerfile의 --mount=type=cache 사용에 필수)
+      - name: Docker Buildx 설정
+        uses: docker/setup-buildx-action@v3
+
+      # Docker Hub 로그인 (Secrets 사용)
+      # PR에서는 Secrets에 접근할 수 없으므로 push 이벤트에서만 동작
+      - name: Docker Hub 로그인
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      # 이미지 메타데이터 생성 (태그 전략)
+      #   - latest  : main 브랜치 push 시 항상 갱신
+      #   - sha-xxxx: 커밋 SHA (롤백 및 추적용)
+      - name: 이미지 메타데이터 생성
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-
+
+      # 빌드 + 조건부 Push
+      #   - PR / develop push  : 빌드만 (push=false) → 이미지 유효성 검증
+      #   - main push          : 빌드 후 Docker Hub에 push (push=true)
+      - name: Docker 이미지 빌드 & Push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # GitHub Actions 레이어 캐시 활용 (빌드 속도 최적화)
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
